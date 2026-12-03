@@ -31,6 +31,11 @@ export type OnChainJob = {
   responseCiphertextHash: `0x${string}`;
   submitBlockNumber: number;
   completionBlockNumber: number;
+  /**
+   * Model id of the session the job ran in, when it was read alongside the
+   * job. This is the model that served the answer, whatever the picker said.
+   */
+  sessionModelId?: `0x${string}`;
 };
 
 import { workerRegistryAbi } from "@/contracts/worker-registry-abi";

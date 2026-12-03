@@ -1,3 +1,5 @@
+import { keccak256, stringToBytes } from "viem";
+
 type MessageWithModelEvidence = {
   metadata?: {
     jobId?: number | null;
@@ -83,4 +85,50 @@ export function jobIdFromMessage(
     }
   }
   return;
+}
+
+export type ServedModelLabel = {
+  /** What the proof panel shows on its "Model" row. */
+  label: string;
+  /**
+   * Set when the model recorded at send time is not the model of the session
+   * the job ran in. The panel says so instead of showing the recorded name.
+   */
+  picked?: string;
+};
+
+/**
+ * Names the model that served a job for the proof panel. The session's model
+ * id read from the chain wins over the name recorded at send time: the
+ * recorded name is what the client meant to use, the session is what ran and
+ * what the fee was charged for. An id that matches neither the catalogue nor
+ * the hash of the recorded name is shown shortened, never as the recorded
+ * name.
+ */
+export function servedModelLabel({
+  sessionModelId,
+  recordedName,
+  models,
+}: {
+  sessionModelId?: string;
+  recordedName?: string;
+  models: ReadonlyArray<{ id: string; name: string }>;
+}): ServedModelLabel | undefined {
+  if (!sessionModelId) {
+    return recordedName ? { label: recordedName } : undefined;
+  }
+  const wanted = sessionModelId.toLowerCase();
+  // The live list only carries models that have a worker right now, so a
+  // model can be missing from it; its on-chain id is the hash of its name.
+  const name =
+    models.find((model) => model.id.toLowerCase() === wanted)?.name ??
+    (recordedName && keccak256(stringToBytes(recordedName)) === wanted
+      ? recordedName
+      : undefined);
+  const label =
+    name ?? `${sessionModelId.slice(0, 10)}…${sessionModelId.slice(-4)}`;
+  if (recordedName && recordedName !== name) {
+    return { label, picked: recordedName };
+  }
+  return { label };
 }

@@ -377,6 +377,15 @@ export class ProtocolTransport {
     return result;
   }
 
+  /**
+   * The on-chain model id this transport opens sessions for. Fixed at
+   * construction: a send must name the model from here, not from the picker,
+   * because the two can differ while a rebuilt transport is pending.
+   */
+  get modelId(): string {
+    return this.sessionMgr.resolvedModelId;
+  }
+
   /** Returns live on-chain job data. */
   getJob(jobId: number): Promise<OnChainJob> {
     return this.sessionMgr.getJob(jobId);
