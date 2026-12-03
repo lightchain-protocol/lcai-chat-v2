@@ -10,9 +10,14 @@ import { $http } from "@/lib/http";
 import { GatewayAuth } from "@/lib/protocol/gateway-auth";
 import { GatewayClient } from "@/lib/protocol/gateway-client";
 import { resolveModelSelection } from "@/lib/protocol/resolve-model";
-import type { SessionStatus, SubmitMode } from "@/lib/protocol/session";
+import type {
+  OnChainJob,
+  SessionStatus,
+  SubmitMode,
+} from "@/lib/protocol/session";
 import type { FailoverStatus, TrackedJob } from "@/lib/protocol/transport";
 import { ProtocolTransport } from "@/lib/protocol/transport";
+import { TransportHolder } from "@/lib/protocol/transport-holder";
 import type { ProtocolLoadingStatus } from "@/lib/types";
 
 /**
@@ -59,18 +64,25 @@ export function useProtocolSession(
     useState<ProtocolLoadingStatus>("idle");
   const [activeJobs, setActiveJobs] = useState<TrackedJob[]>([]);
   const [timedOutJob, setTimedOutJob] = useState<TrackedJob | null>(null);
-  const transportRef = useRef<ProtocolTransport | null>(null);
+  // The chat's one transport. Its builds are invalidated on every model, chat
+  // or wallet change, so a build that was still resolving when the user
+  // switched models can never be installed for the old model.
+  const holderRef = useRef(new TransportHolder<ProtocolTransport>());
   const gatewayRef = useRef<GatewayClient | null>(null);
   const walletClientRef = useRef(walletClient);
   const addressRef = useRef(address);
   const submitModeRef = useRef<SubmitMode>(submitMode);
   const walletAddress = address ?? null;
   const lastWalletAddressRef = useRef<string | null>(walletAddress);
-  // Tracks the modelId a transport was actually built for, so the
-  // model-switch effect below only tears down when it *changes* — not on
-  // every render, and not on the very first mount (releaseTransport() is
-  // already called for that by the existing chatId effect).
-  const lastModelIdRef = useRef<string>(modelId);
+  // The selection as of the latest render. Transport builds read it from
+  // here, not from a closure: @ai-sdk/react's useChat keeps the transport it
+  // was first given for the life of the chat, so the send path calls this
+  // hook's getTransport from the chat's FIRST render. A closure there would
+  // build every later transport for the model selected at page load, and a
+  // prompt sent to the newly picked model would open a session for the old
+  // one. The model-switch effect below also uses it to tear down only when
+  // the selection actually changes.
+  const modelIdRef = useRef<string>(modelId);
 
   // Protocol always targets the first configured chain (lcaiDevnet),
   // regardless of which chain the wallet is connected to.
@@ -114,20 +126,20 @@ export function useProtocolSession(
       throw new Error("No models available from gateway");
     }
 
-    const resolved = resolveModelSelection(modelId, models);
+    const selection = modelIdRef.current;
+    const resolved = resolveModelSelection(selection, models);
     if (!resolved) {
       throw new Error(
-        `Model ${modelId} is not one this network serves — pick another from the model menu.`
+        `Model ${selection} is not one this network serves — pick another from the model menu.`
       );
     }
 
     return resolved.id;
-  }, [modelId, getGateway]);
+  }, [getGateway]);
 
-  // Lazily create the transport — returns a promise since model resolution is async
+  // Builds a transport for the current selection. Only the holder installs
+  // it, and only if no model/chat/wallet change overtook the build.
   const createTransport = useCallback(async () => {
-    if (transportRef.current) return transportRef.current;
-
     const client = walletClientRef.current;
     if (!client?.account) {
       throw new Error(
@@ -277,7 +289,6 @@ export function useProtocolSession(
       setActiveJobs(transport.listJobs());
       setTimedOutJob(job);
     });
-    transportRef.current = transport;
     return transport;
   }, [
     chatId,
@@ -290,22 +301,15 @@ export function useProtocolSession(
 
   // One transport per chat even when two callers race inside the async
   // model-resolution window (pre-warm on the first keystroke, send on Enter):
-  // the in-flight promise is shared until it settles.
-  const transportPromiseRef = useRef<Promise<ProtocolTransport> | null>(null);
-  const getTransport = useCallback(async () => {
-    if (transportRef.current) return transportRef.current;
-    if (!transportPromiseRef.current) {
-      transportPromiseRef.current = createTransport().finally(() => {
-        transportPromiseRef.current = null;
-      });
-    }
-    return transportPromiseRef.current;
-  }, [createTransport]);
+  // the holder shares the in-flight build.
+  const getTransport = useCallback(
+    () => holderRef.current.get(createTransport),
+    [createTransport]
+  );
 
   /** Drop relay + in-memory state; keep sessionStorage for this chat. */
   const releaseTransport = useCallback(() => {
-    transportRef.current?.release();
-    transportRef.current = null;
+    holderRef.current.take()?.release();
     gatewayRef.current = null;
     setStatus("idle");
     setError(null);
@@ -316,8 +320,7 @@ export function useProtocolSession(
 
   /** Full teardown including persisted tab session (wallet change / disconnect). */
   const resetForWallet = useCallback(() => {
-    transportRef.current?.destroy();
-    transportRef.current = null;
+    holderRef.current.take()?.destroy();
     gatewayRef.current = null;
     setStatus("idle");
     setError(null);
@@ -330,17 +333,16 @@ export function useProtocolSession(
   // Cleanup on unmount — preserve per-chat sessionStorage so revisiting the chat restores the session
   useEffect(() => {
     return () => {
-      transportRef.current?.release();
-      transportRef.current = null;
+      holderRef.current.take()?.release();
     };
   }, []);
 
   const retryFailover = useCallback(async () => {
-    await transportRef.current?.retryFailover();
+    await holderRef.current.installed?.retryFailover();
   }, []);
 
   const startNewSession = useCallback(() => {
-    transportRef.current?.startNewSession();
+    holderRef.current.installed?.startNewSession();
     resetForWallet();
   }, [resetForWallet]);
 
@@ -369,16 +371,16 @@ export function useProtocolSession(
   // mid-chat. Without this, changing `modelId` was silently a no-op —
   // getTransport() would keep returning the already-built transport bound
   // to the old model, since only chatId changes triggered a release.
-  // Skips the very first render (lastModelIdRef starts equal to modelId),
-  // so this doesn't double-release alongside the chatId effect on mount.
+  // Skips the very first render (modelIdRef starts equal to modelId), so
+  // this doesn't double-release alongside the chatId effect on mount.
   useEffect(() => {
-    if (lastModelIdRef.current === modelId) return;
-    lastModelIdRef.current = modelId;
+    if (modelIdRef.current === modelId) return;
+    modelIdRef.current = modelId;
     releaseTransport();
   }, [modelId, releaseTransport]);
 
   const claimJobTimeout = useCallback(async (jobId: number) => {
-    const transport = transportRef.current;
+    const transport = holderRef.current.installed;
     if (!transport) throw new Error("No active transport");
     const result = await transport.claimJobTimeout(jobId);
     setActiveJobs(transport.listJobs());
@@ -387,7 +389,7 @@ export function useProtocolSession(
   }, []);
 
   const disputeJob = useCallback(async (jobId: number) => {
-    const transport = transportRef.current;
+    const transport = holderRef.current.installed;
     if (!transport) throw new Error("No active transport");
     const result = await transport.disputeJob(jobId);
     setActiveJobs(transport.listJobs());
@@ -398,15 +400,40 @@ export function useProtocolSession(
     setTimedOutJob(null);
   }, []);
 
+  // A session's model is fixed when it opens, so each one is read once.
+  const sessionModelCacheRef = useRef(new Map<number, `0x${string}`>());
+
   /**
-   * Reads a job straight from the chain. The proof panel needs this rather
-   * than the tracked-job cache (current page load only) — a reloaded
-   * conversation still has to be verifiable, and after a reload there is no
-   * transport until the next send, so fall back to a plain publicClient read.
+   * The model a session was opened for, read from the chain. This, not the
+   * picker, is what served a job: the proof panel names the model from here.
    */
-  const fetchOnChainJob = useCallback(
-    async (jobId: number) => {
-      const transport = transportRef.current;
+  const readSessionModelId = useCallback(
+    async (sessionId: number): Promise<`0x${string}` | undefined> => {
+      const cached = sessionModelCacheRef.current.get(sessionId);
+      if (cached) return cached;
+      const jobRegistryAddress = config.jobRegistryAddress[protocolChainId];
+      if (!jobRegistryAddress || jobRegistryAddress === "0x") return;
+      try {
+        const session = await publicClient.readContract({
+          address: jobRegistryAddress,
+          abi: jobRegistryAbi,
+          functionName: "getSession",
+          args: [BigInt(sessionId)],
+        });
+        sessionModelCacheRef.current.set(sessionId, session.modelId);
+        return session.modelId;
+      } catch {
+        // The panel falls back to the label recorded at send time.
+        return;
+      }
+    },
+    [protocolChainId, publicClient]
+  );
+
+  /** The bare Job struct; fetchOnChainJob adds the session's model. */
+  const readOnChainJob = useCallback(
+    async (jobId: number): Promise<OnChainJob | null> => {
+      const transport = holderRef.current.installed;
       if (transport) {
         try {
           return await transport.getJob(jobId);
@@ -451,10 +478,27 @@ export function useProtocolSession(
     [protocolChainId, publicClient]
   );
 
+  /**
+   * Reads a job straight from the chain, with the model of the session it ran
+   * in. The proof panel needs this rather than the tracked-job cache (current
+   * page load only) — a reloaded conversation still has to be verifiable, and
+   * after a reload there is no transport until the next send, so fall back to
+   * a plain publicClient read.
+   */
+  const fetchOnChainJob = useCallback(
+    async (jobId: number): Promise<OnChainJob | null> => {
+      const job = await readOnChainJob(jobId);
+      if (!job) return null;
+      const sessionModelId = await readSessionModelId(job.sessionId);
+      return sessionModelId ? { ...job, sessionModelId } : job;
+    },
+    [readOnChainJob, readSessionModelId]
+  );
+
   /** Stake bonded behind a worker, for the proof panel. Null on failure. */
   const fetchWorkerStake = useCallback(
     async (worker: string) => {
-      const transport = transportRef.current;
+      const transport = holderRef.current.installed;
       if (transport) {
         try {
           return await transport.getWorkerStake(worker);
@@ -486,7 +530,7 @@ export function useProtocolSession(
    * steer the user to the bond dispute.
    */
   const disputeResponseMismatch = useCallback(async (jobId: number) => {
-    const transport = transportRef.current;
+    const transport = holderRef.current.installed;
     if (!transport) throw new Error("No active transport");
     const result = await transport.disputeResponseMismatch(jobId);
     setActiveJobs(transport.listJobs());
@@ -495,7 +539,7 @@ export function useProtocolSession(
 
   /** True while disputeResponseMismatch(jobId) can still be filed. */
   const hasMismatchEvidence = useCallback((jobId: number) => {
-    return transportRef.current?.hasMismatchEvidence(jobId) ?? false;
+    return holderRef.current.installed?.hasMismatchEvidence(jobId) ?? false;
   }, []);
 
   /**
@@ -503,7 +547,7 @@ export function useProtocolSession(
    * once the window has passed. Backs the verifiable-transcript export.
    */
   const getShareEvidence = useCallback((jobId: number) => {
-    return transportRef.current?.getShareEvidence(jobId) ?? null;
+    return holderRef.current.installed?.getShareEvidence(jobId) ?? null;
   }, []);
 
   return {

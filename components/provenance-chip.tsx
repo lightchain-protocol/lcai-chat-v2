@@ -10,8 +10,10 @@ import {
 import { memo, useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Address } from "viem";
+import { useModels } from "@/hooks/use-models";
 import { formatLcai } from "@/lib/lcai";
 import type { GenerationStats } from "@/lib/protocol/relay-client";
+import { servedModelLabel } from "@/lib/protocol/served-model";
 import type { OnChainJob } from "@/lib/protocol/session";
 import type { SettlementProgress } from "@/lib/protocol/settlement";
 import {
@@ -81,7 +83,10 @@ function PureProvenanceChip({
   explorerBaseUrl?: string;
   disputeResponseMismatch?: (jobId: number) => Promise<{ txHash: string }>;
   hasMismatchEvidence?: (jobId: number) => boolean;
-  /** Friendly catalogue id of the serving model, from protocolMeta.model. */
+  /**
+   * Name of the model the client meant to use, recorded at send time
+   * (protocolMeta.model). The on-chain session's model overrides it.
+   */
   servedModelId?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -94,6 +99,7 @@ function PureProvenanceChip({
   const [pulse, setPulse] = useState(false);
 
   const jobId = proof?.jobId ?? jobIdProp ?? null;
+  const { models } = useModels();
 
   useEffect(() => {
     if (!(jobId !== null && fetchOnChainJob)) {
@@ -172,6 +178,11 @@ function PureProvenanceChip({
 
   const worker =
     job?.worker ?? verificationWorker(proof, freshSigner) ?? fallbackWorker;
+  const model = servedModelLabel({
+    sessionModelId: job?.sessionModelId,
+    recordedName: servedModelId,
+    models,
+  });
   const settled = settlement?.stage === "settled";
   const failed = settlement?.stage === "failed";
 
@@ -347,7 +358,12 @@ function PureProvenanceChip({
           {(proof || job) && (
             <dl className="space-y-1">
               {jobId !== null && <Field label="Job" value={`#${jobId}`} />}
-              {servedModelId && <Field label="Model" value={servedModelId} />}
+              {model && <Field label="Model" value={model.label} />}
+              {/* The session ran a different model than the one picked. The
+                  fee below is that session's, so say so next to it. */}
+              {model?.picked && (
+                <Field label="You picked" value={model.picked} />
+              )}
               {job && (
                 <>
                   {/* What this answer actually cost, read from the chain rather

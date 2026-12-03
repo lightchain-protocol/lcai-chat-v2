@@ -471,6 +471,15 @@ export function Chat({
 
   const sessionRecovering = isProtocolMode && failoverStatus !== "none";
 
+  // useChat keeps the transport it was FIRST given for the life of the chat
+  // and ignores the ones built on later renders, so the fetch below must not
+  // close over getProtocolTransport: it would be the first render's copy. Read
+  // the latest one through this ref instead.
+  const getProtocolTransportRef = useRef(getProtocolTransport);
+  useEffect(() => {
+    getProtocolTransportRef.current = getProtocolTransport;
+  }, [getProtocolTransport]);
+
   // Build the transport — protocol mode uses DefaultChatTransport with a custom
   // fetch that routes through ProtocolTransport (encrypt → gateway → relay).
   // DefaultChatTransport handles Response → UIMessageChunk stream conversion.
@@ -480,7 +489,7 @@ export function Chat({
       return new DefaultChatTransport({
         api: "/protocol",
         async fetch(_url, init) {
-          const t = await getProtocolTransport();
+          const t = await getProtocolTransportRef.current();
           const body = JSON.parse((init?.body as string) ?? "{}");
           const protocolBody = {
             ...body,
@@ -492,7 +501,10 @@ export function Chat({
           // this happens in prepareSendMessagesRequest, but that hook isn't
           // called for this transport's own fetch, so availability outcomes
           // in protocol mode were never recorded without it.
-          lastSentModelRef.current = currentModelIdRef.current;
+          // Both name the model the transport is bound to — the session that
+          // runs and is charged for this prompt — not the picker, which can
+          // already show another model.
+          lastSentModelRef.current = t.modelId;
           const { response } = await t.sendMessages({
             messages: protocolBody.messages ?? [],
             body: {
@@ -505,7 +517,7 @@ export function Chat({
               // assistant message's protocolMeta for the proof panel and
               // transcripts.
               friendlyModelId: availableModelsRef.current.find(
-                (m) => m.id === currentModelIdRef.current
+                (m) => m.id === t.modelId
               )?.name,
             },
             signal: init?.signal ?? undefined,
@@ -536,7 +548,7 @@ export function Chat({
         };
       },
     });
-  }, [id, visibilityType, getProtocolTransport]);
+  }, [id, visibilityType]);
 
   // Fetch prompt templates to match initial prompt
   const { data: promptTemplates } = useSWR<PromptTemplate[]>(
